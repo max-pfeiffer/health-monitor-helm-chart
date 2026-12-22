@@ -20,21 +20,33 @@
 * `networkPolicy.enabled` (default `true`) and `networkPolicy.flavor`:
   * `cilium` (default): `CiliumNetworkPolicy` (`cilium.io/v2`)
   * `kubernetes`: `networking.k8s.io/v1` `NetworkPolicy`
-* **Why Cilium:** traffic from the Cilium Gateway (Envoy) reaches the pods with Cilium's reserved **`ingress`
-  identity**, which no standard `NetworkPolicy` selector can match. It is allowed with `fromEntities: [ingress]`.
+* **Why Cilium:** traffic from the Cilium Gateway reaches the pods from Cilium's Envoy, with the reserved **`ingress`
+  identity** ("the Cilium Envoy instance that handles ingress L7 traffic"). No standard `NetworkPolicy` selector can
+  match it. It is allowed with `fromEntities: [ingress]`.
+  * Cilium documents this for Cilium Ingress (Hubble shows the source as `(ingress)`). Gateway API uses the same
+    Envoy, but the docs do not say so explicitly, so the phase 9 e2e test **must** confirm it with
+    `hubble observe --to-pod <backend-pod>`.
 * With the `kubernetes` flavor, the gateway source is a configurable namespace/pod selector.
 
 ### Explicit default-deny (critical)
 Empty rules mean **opposite** things in the two flavors. In a Kubernetes `NetworkPolicy`, `ingress: [{}]` /
-`egress: [{}]` **allows all**. Never render empty rules (`- {}`) in either flavor.
+`egress: [{}]` **allows all**. In a `CiliumNetworkPolicy`, the same section **denies all**. Keep the two flavors in
+separate templates and never share rule snippets between them.
 
-* **Cilium:** a direction is default-deny as soon as the policy has at least one allow rule in it. If a direction
-  must allow **nothing**, render an explicit deny: `ingressDeny: [{fromEntities: [all]}]` or
-  `egressDeny: [{toEntities: [all]}]`. Deny rules take precedence over allow rules. So render the deny only when the
-  component has no allow rules in that direction (including `extraIngress`/`extraEgress`).
+* **Cilium** (documented in [Layer 3 policies](https://docs.cilium.io/en/stable/security/policy/layer3/)): an
+  endpoint enters default-deny for a direction as soon as a policy that selects it contains an `ingress`/`egress`
+  section. To deny a direction **without allowing anything**, Cilium's documented idiom is a section with a single
+  empty rule: `egress: [{}]` or `ingress: [{}]`. Use this idiom **only in Cilium templates**, and only when the
+  component has no allow rules in that direction (including `extraIngress`/`extraEgress`). Otherwise just render
+  the allow rules.
+* Do **not** use `ingressDeny`/`egressDeny` with `all` as a deny-all. It is not a documented pattern, and deny rules
+  take precedence over every allow rule, so they would override `extraEgress`. Deny policies also support neither L7
+  rules nor `toFQDNs`.
+* Do not use `enableDefaultDeny`: it is not described in the Cilium docs we rely on.
 * **Kubernetes:** always set `policyTypes: [Ingress, Egress]`. For "allow nothing", omit the `ingress`/`egress` list.
-* `helm unittest` asserts the deny-all for each component and each flavor. Verify on a cluster with
-  `hubble observe --verdict DROPPED`.
+  **Never** render `- {}` here (it allows everything).
+* `helm unittest` asserts the deny-all for each component and each flavor, and that the `kubernetes` flavor never
+  contains an empty rule. Verify on a cluster with `hubble observe --verdict DROPPED`.
 
 ### Ports
 Cilium and Kubernetes policies match **container (target) ports**, not Service ports: backend 8000, frontend 8080,
