@@ -22,10 +22,12 @@
   PRs, use a GitHub App token for release-please.
 
 ## Release workflow (`.github/workflows/release.yml`, on push to `main`)
-1. `googleapis/release-please-action` (id `release`).
-2. Only when a release was created. The chart is a **path package**, so the outputs are prefixed with the path:
+1. `googleapis/release-please-action@v4` (id `release`), pinned to a commit SHA.
+2. Only when a release was created. The chart is a **path package**, so the outputs are prefixed with the path
+   (README, "Path outputs"): `charts/health-monitor--release_created`, `charts/health-monitor--version` and
+   `charts/health-monitor--tag_name`. The path contains `/`, so use bracket access:
    `if: ${{ steps.release.outputs['charts/health-monitor--release_created'] }}`. Plain `release_created` is only set
-   for a package at the repository root. Verify this against the action's docs for the version in use.
+   for a package at the repository root (`.`).
 3. `helm package charts/health-monitor`
 4. `helm registry login ghcr.io -u ${{ github.actor }} --password-stdin` (with `GITHUB_TOKEN`)
 5. `helm push health-monitor-<version>.tgz oci://ghcr.io/max-pfeiffer/charts`, and capture the digest from the output.

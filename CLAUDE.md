@@ -25,7 +25,8 @@ They are prerequisites. The chart consumes them and never creates, modifies or d
 | Component | Version / product |
 |---|---|
 | Gateway API | **v1.6.3** CRDs (standard channel), `HTTPRoute` `gateway.networking.k8s.io/v1` |
-| CNI and Gateway implementation | **Cilium** (Cilium Gateway API) |
+| Kubernetes | **≥ 1.33** (Cilium 1.20 is e2e-tested on 1.33–1.36) |
+| CNI and Gateway implementation | **Cilium ≥ 1.20.3** (Cilium Gateway API; 1.20 requires Gateway API ≥ v1.6.1, and 1.20.3 moved its conformance dependency to v1.6.3) |
 | GitOps | **Argo CD** |
 | Database | PostgreSQL run by **CloudNativePG**, managed outside the chart |
 | Identity provider | **Keycloak**, running in the same cluster **behind the same Gateway** |
@@ -77,7 +78,7 @@ README.md                     # prerequisites, installation, Argo CD example, op
   `topologySpreadConstraints`.
 * Do not render `spec.replicas` when the HPA is enabled, or Argo CD and the HPA fight over it.
 * Zero-downtime rollouts: a rolling update with `maxUnavailable: 0`, readiness probes, and a native
-  `lifecycle.preStop.sleep` (Kubernetes ≥ 1.30) so the Gateway stops routing before the pod shuts down. Do not run
+  `lifecycle.preStop.sleep` (beta and enabled by default since Kubernetes 1.30) so the Gateway stops routing before the pod shuts down. Do not run
   `sleep` commands in the containers.
 * Always set resource requests, because the HPA needs them.
 * **Database connection budget:** each backend replica can open up to **15** connections (SQLAlchemy pool 5 +
@@ -118,9 +119,9 @@ README.md                     # prerequisites, installation, Argo CD example, op
   meaning differs between Cilium and Kubernetes (see `docs/networking.md`).
 
 ### Chart conventions
-* `Chart.yaml`: `apiVersion: v2`, `type: application`, name `health-monitor`, no dependencies. `kubeVersion`: at least
-  `>=1.30.0-0` (for `preStop.sleep`), raised if Gateway API v1.6.3 or the supported Cilium version needs more. Look
-  this up, do not guess.
+* `Chart.yaml`: `apiVersion: v2`, `type: application`, name `health-monitor`, no dependencies.
+  `kubeVersion: ">=1.33.0-0"`: the oldest version Cilium 1.20 is tested on. Gateway API supports the 5 most recent
+  minor versions, and `preStop.sleep` exists since 1.30. Raise it when the supported Cilium version drops 1.33.
 * **Do not bump the chart `version` by hand.** release-please does it from Conventional Commits.
 * **Image tags** are pinned per component (`backend.image.tag`, `frontend.image.tag`). Never `latest`, never derived
   from `appVersion`. `appVersion` mirrors the backend tag, for display only. Renovate updates the tags.
