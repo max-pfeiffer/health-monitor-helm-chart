@@ -1,237 +1,162 @@
 # CLAUDE.md
 
-Instructions for Claude when working on this repository.
+Instructions for Claude when working on this repository. This file holds the rules and decisions. The reference
+material is in `docs/`: read the matching file **before** working on that area.
 
-## Purpose
+| Working on… | Read first |
+|---|---|
+| Deployments, env vars, URLs, database, Keycloak, migrations | [`docs/applications.md`](docs/applications.md) |
+| HTTPRoutes, Ingress, network policies | [`docs/networking.md`](docs/networking.md) |
+| CI, release-please, publishing, signing, Renovate, validation, e2e tests | [`docs/release.md`](docs/release.md) |
 
-This repository contains a Helm chart that installs the **Health Monitor** application stack on Kubernetes:
+## Purpose and scope
 
-* [Health Monitor Backend](https://github.com/max-pfeiffer/health-monitor-backend): provides the REST API
-* [Health Monitor Frontend](https://github.com/max-pfeiffer/health-monitor-frontend): the web UI, which uses the backend's REST API
+A Helm chart (`health-monitor`) that installs the Health Monitor applications:
+
+* [Health Monitor Backend](https://github.com/max-pfeiffer/health-monitor-backend): the REST API (FastAPI)
+* [Health Monitor Frontend](https://github.com/max-pfeiffer/health-monitor-frontend): the web UI (a single-page app
+  served by nginx). It uses the backend's REST API **from the browser**.
+
+**Out of scope:** the PostgreSQL database (run by CloudNativePG), Keycloak, the Gateway, the CNPG operator and Cilium.
+They are prerequisites. The chart consumes them and never creates, modifies or deletes them.
+
+## Target environment
+
+| Component | Version / product |
+|---|---|
+| Gateway API | **v1.6.3** CRDs (standard channel), `HTTPRoute` `gateway.networking.k8s.io/v1` |
+| CNI and Gateway implementation | **Cilium** (Cilium Gateway API) |
+| GitOps | **Argo CD** |
+| Database | PostgreSQL run by **CloudNativePG**, managed outside the chart |
+| Identity provider | **Keycloak**, running in the same cluster **behind the same Gateway** |
+| Chart distribution | **OCI chart on GHCR** (`oci://ghcr.io/max-pfeiffer/charts/health-monitor`), released with **release-please** |
 
 ## Architecture
 
 ```
-            ┌──► Frontend (static files: SPA, /config.json)
-Browser ──► Gateway
-   │        └──► Backend (REST API) ──► PostgreSQL (CloudNativePG cluster)
-   │                    │
-   └──► Keycloak ◄──────┘   (OIDC authentication / JWKS)
+            ┌──► Frontend pods (static files: SPA, /config.json)
+Browser ──► Cilium Gateway
+            ├──► Backend pods (REST API /api/v1) ──► PostgreSQL (external, CNPG)
+            └──► Keycloak (external)                    ▲
+                     ▲                                  └── Migrations Job (pre-install/pre-upgrade, PreSync)
+Backend pods ────────┘ internal Service URL (JWKS fetch), not through the Gateway
 ```
 
-The browser loads the frontend's static files and then calls the backend REST API and Keycloak **directly**. The
-frontend pods never talk to the backend or to Keycloak.
+* The browser loads the frontend and then calls the backend and Keycloak **directly** through the Gateway. The
+  frontend pods make no outgoing connections at all.
+* The backend fetches Keycloak's JWKS **server-side** through Keycloak's **cluster-internal Service**
+  (`keycloak.backendUrl`), never through the public Gateway URL (see `docs/networking.md`).
 
-### Backend
-* A Python FastAPI app (uvicorn, one process per container), with SQLModel/SQLAlchemy, psycopg2 and Alembic.
-  Image: `pfeiffermax/health-monitor-backend`, runs as uid 1000. Container port **8000**.
-* The image entrypoint **requires a command argument**. Without one it exits with code 104:
-  * `args: ["health-monitor-backend"]` starts the API server (the `Deployment`).
-  * `args: ["database-migrations"]` runs `alembic upgrade head` followed by `alembic check` (the migrations `Job`).
-* Endpoints:
-  * REST API under **`/api/v1/...`**
-  * `/healthz`: liveness, no dependencies. Use it for the `livenessProbe`.
-  * `/readyz`: readiness, runs `SELECT 1` against the database. Use it for the `readinessProbe`.
-  * `/docs` (Swagger UI); `/` redirects to `/docs`
-* Deployed as a `Deployment` with a `Service`, and exposed through an `HTTPRoute` (or optionally an `Ingress`) on the
-  path prefix `/api`, with no path rewrite. See [Exposing the applications](#exposing-the-applications-gateway-api).
-* Uses a PostgreSQL database. **The chart does not run PostgreSQL itself**: it is run and configured by
-  [CloudNativePG (CNPG)](https://cloudnative-pg.io/).
-* Validates the access tokens that Keycloak issues (RS256 JWTs, user = `sub` claim). It fetches the JWKS **server-side**
-  from Keycloak and caches it for 15 minutes.
-* matplotlib writes to `MPLCONFIGDIR=/tmp/matplotlib`. To use `readOnlyRootFilesystem: true`, mount an `emptyDir` at
-  `/tmp`.
+## Repository layout
 
-#### Backend environment variables
+```
+charts/health-monitor/        # the chart
+  Chart.yaml  values.yaml  values.schema.json  README.md (helm-docs)  NOTES.txt
+  ci/                         # values files for ct lint and validation
+  templates/  templates/tests/
+  tests/                      # helm-unittest suites
+docs/                         # reference for Claude and maintainers
+hack/e2e/                     # kind + Cilium end-to-end setup
+.github/workflows/            # ci.yml, release.yml
+ct.yaml  renovate.json  release-please-config.json  .release-please-manifest.json
+README.md                     # prerequisites, installation, Argo CD example, operations
+```
 
-| Variable | Default in app | Chart behaviour |
-|---|---|---|
-| `DATABASE_URL` | `postgresql+psycopg2://postgres:postgres@localhost:5432/health_monitor` | **Always set by the chart from a Secret** (`secretKeyRef`). With CNPG, use the `uri` key of `<cluster-name>-app` (`postgresql://…`: SQLAlchemy defaults to psycopg2). With an external DB, use an `existingSecret` plus key. |
-| `KEYCLOAK_URL` | `http://localhost:8080` | **Required.** Base URL that the backend pod uses to fetch `${KEYCLOAK_URL}/realms/${KEYCLOAK_REALM}/protocol/openid-connect/certs`. It may be a cluster-internal URL, because the backend does not verify the issuer. Default: the public Keycloak URL that the frontend uses, overridable separately. |
-| `KEYCLOAK_REALM` | `health-monitor` | Shared `keycloak.realm` value, used for both the frontend and the backend. |
-| `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` | Comma-separated origins. **Always set it**, or the default (localhost) breaks production. Default: the frontend's origin(s) from its route hostnames (`https://<hostname>`). Extra origins are configurable. |
-| `KEYCLOAK_JWKS_JSON` | unset | Inline JWKS that bypasses Keycloak. **For tests only**: do not expose it in `values.yaml`. |
+## Core rules
 
-Migrations `Job` only:
+### Applications and configuration
+* Take environment variables, ports, probes and commands from `docs/applications.md`. Do not invent settings. When
+  bumping an image tag, check the app repository for new or changed settings and update `docs/applications.md`.
+* Derive the public URLs and the cross-application settings (`VITE_API_BASE_URL`, `CORS_ALLOWED_ORIGINS`, Keycloak
+  URL/realm) in **one place in `_helpers.tpl`**.
+* Secrets are only ever referenced (`existingSecret`), never rendered or stored in values.
 
-| Variable | Purpose |
-|---|---|
-| `DATABASE_URL` | Same Secret as the backend |
-| `DATABASE_ALEMBIC_MIGRATION_ROLLBACK` | `"true"` runs `alembic downgrade $DATABASE_ALEMBIC_MIGRATION_REVISION` instead of upgrading. Default `"false"`. Expose it as an explicit, documented manual operation only. |
-| `DATABASE_ALEMBIC_MIGRATION_REVISION` | Target revision for a rollback |
-
-### Frontend
-* A Vue 3 single-page app / PWA served as static files by unprivileged nginx (`nginxinc/nginx-unprivileged`, uid 101).
-  Image: `pfeiffermax/health-monitor-frontend`. Container port **8080**, probe endpoint **`/healthz`**.
-* Deployed as a `Deployment` with a `Service`, and exposed through an `HTTPRoute` (or optionally an `Ingress`).
-* There is no server-side logic and no reverse proxy to the backend. At container start, an entrypoint script renders
-  `/config.json` from environment variables, and the app running in the browser fetches it:
-  * `VITE_API_BASE_URL` (required): the **public, browser-reachable origin** of the backend, e.g.
-    `https://health.example.com`, **without** a path: the frontend itself appends `/api/v1/...`. Never use a
-    cluster-internal `Service` DNS name. It defaults to `https://<backend route hostname>`. It must not be empty: the
-    container fails to start without it.
-  * `VITE_KEYCLOAK_URL` (required): the public Keycloak URL
-  * `VITE_KEYCLOAK_REALM` (default `health-monitor`), `VITE_KEYCLOAK_CLIENT_ID` (default `health-monitor-frontend`)
-* **Depends on the backend REST API**, which the browser calls with a `Bearer` token from keycloak-js. If the frontend and
-  the backend have different origins, the backend's CORS allowed origins (`CORS_ALLOWED_ORIGINS`) must include the
-  frontend's origin. Derive the default from the frontend's route hostname.
-* Authenticates users against Keycloak in the browser (keycloak-js, public client).
-* `readOnlyRootFilesystem: true` does not work out of the box, because the entrypoint writes `config.json` into the
-  document root and nginx needs writable cache/pid paths. Keep it `false` for the frontend unless the image is changed.
-
-### Database (CloudNativePG)
-* The CNPG operator is a **prerequisite** that is installed cluster-wide. Do not bundle the operator in this chart;
-  document it as a requirement in the README.
-* The chart creates a `postgresql.cnpg.io/v1` `Cluster` resource for the backend database. Put instances, storage size,
-  storage class, resources, the PostgreSQL version/image and the bootstrap (`initdb` database and owner) in
-  `values.yaml`.
-* Connect the backend with the credentials that CNPG generates:
-  * Secret `<cluster-name>-app` (keys: `username`, `password`, `host`, `port`, `dbname`, `uri`)
-  * Read/write service `<cluster-name>-rw`
-* Inject the credentials into the backend through `secretKeyRef`. Never put database passwords into `values.yaml` or
-  ConfigMaps.
-* Make backups (`barmanObjectStore` or the Barman Cloud plugin) and monitoring (`PodMonitor`) optional, and disable them
-  by default.
-* Allow using an existing external database instead of CNPG (`postgresql.cnpg.enabled: false` plus connection settings
-  or an existing secret).
-
-### Authentication (Keycloak)
-* Keycloak handles authentication for both applications.
-* Treat Keycloak as an **external dependency**: the chart configures the applications to use it and does not install
-  Keycloak. If installing a Keycloak instance is ever needed, make it optional and disabled by default.
-* Settings that must come from `values.yaml`:
-  * `keycloak.url`: the public Keycloak base URL (frontend `VITE_KEYCLOAK_URL`, and the default for the backend)
-  * `keycloak.backendUrl` (optional): the URL the backend uses for JWKS fetching, e.g. a cluster-internal service
-  * `keycloak.realm` (default `health-monitor`)
-  * `keycloak.frontendClientId` (default `health-monitor-frontend`): a public client with the standard flow
-* The backend has **no client ID or client secret**. It does not check the audience (`verify_aud: False`) or the
-  issuer, only the RS256 signature against the realm's JWKS. Do not invent backend client settings.
-* The Keycloak realm/client setup (redirect URIs `https://<frontend host>/*`, web origins) is done outside this chart.
-  Document what is needed in the README and `NOTES.txt`.
-
-## Exposing the applications (Gateway API)
-
-* The chart **must support the [Gateway API](https://gateway-api.sigs.k8s.io/)**. `HTTPRoute`
-  (`gateway.networking.k8s.io/v1`) is the primary way to expose the backend and the frontend.
-* Attach routes to an **existing** `Gateway` through configurable `parentRefs` (name, namespace, `sectionName`). The
-  chart does not create the `Gateway` or `GatewayClass`: those belong to the cluster operator.
-* Configurable per component: `hostnames`, path matches, `filters`, extra `rules`, annotations and labels.
-* Typical setup: one hostname, with the backend on `PathPrefix /api` and the frontend on `/`. Do not rewrite paths:
-  the backend serves `/api/v1/...` itself. In this setup the frontend and backend share an origin, so CORS is not
-  strictly needed, but still set `CORS_ALLOWED_ORIGINS` to that origin. Separate hostnames must also work.
-* Optionally expose `/docs` and `/openapi.json` of the backend (disabled by default).
-* Keep classic `Ingress` support as an alternative for clusters without Gateway API, disabled by default. Enabling both
-  for the same component should fail with a clear error message (`fail` in the templates).
-* Do not render `HTTPRoute` resources if the Gateway API CRDs are missing. Check with
-  `.Capabilities.APIVersions.Has "gateway.networking.k8s.io/v1"` and fail with a helpful message.
-
-## Horizontal scaling
-
-Both applications must be able to run with multiple replicas.
-
-* Keep both applications stateless in Kubernetes: no `PersistentVolumeClaim`s, no local session state, no sticky
-  sessions required. Shared state belongs in PostgreSQL or Keycloak.
-* Per component: `replicaCount`, and an optional `HorizontalPodAutoscaler` (`autoscaling/v2`) with min/max replicas and
-  CPU/memory targets. Do not render `spec.replicas` when the HPA is enabled.
-* Per component: an optional `PodDisruptionBudget` (`minAvailable` or `maxUnavailable`). Make sure the default can never
-  block node drains when there is only one replica.
-* Default `topologySpreadConstraints` or pod anti-affinity that spreads replicas across nodes (soft, i.e.
-  `ScheduleAnyway`/preferred), overridable in values.
-* Use a rolling update strategy, readiness probes and graceful shutdown (`terminationGracePeriodSeconds`, optionally a
-  `preStop` hook) so that scaling and rollouts cause no downtime.
+### Horizontal scaling
+* Both apps are stateless and must run with multiple replicas. Per component: `replicaCount`, an optional HPA
+  (`autoscaling/v2`), an optional PDB that never blocks drains with a single replica, and soft
+  `topologySpreadConstraints`.
+* Do not render `spec.replicas` when the HPA is enabled, or Argo CD and the HPA fight over it.
+* Zero-downtime rollouts: a rolling update with `maxUnavailable: 0`, readiness probes, and a native
+  `lifecycle.preStop.sleep` (Kubernetes ≥ 1.30) so the Gateway stops routing before the pod shuts down. Do not run
+  `sleep` commands in the containers.
 * Always set resource requests, because the HPA needs them.
-* Database migrations must run **once per release** in a dedicated `Job` (same image, `args: ["database-migrations"]`).
-  Never run them in an init container or at startup of every backend replica: Alembic does not lock, so concurrent runs
-  conflict.
-  * Use a Helm hook `post-install,pre-upgrade` with `hook-delete-policy: before-hook-creation,hook-succeeded`.
-    `pre-install` does not work with the bundled CNPG cluster: the `Cluster` and its `-app` Secret are created by the
-    same release, so they do not exist yet. On install, the Job must wait until the database is reachable (retry
-    with a `backoffLimit`, or a wait init container).
-  * Set `backoffLimit`, `activeDeadlineSeconds` and `ttlSecondsAfterFinished`, and use the backend's pod and container
-    security contexts.
-* The database scales separately through the CNPG `Cluster` `instances` value. The backend connects to the `-rw` service.
-  Read-only traffic may use `-ro` only if the backend supports that.
+* **Database connection budget:** each backend replica can open up to **15** connections (SQLAlchemy pool 5 +
+  overflow 10; the app does not make this configurable). The templates must `fail` if
+  `(max replicas + 1 migrations Job) × 15 > database.maxConnections − database.reservedConnections`. Max replicas means
+  `autoscaling.maxReplicas` when the HPA is on, else `replicaCount`.
 
-## Network policies
+### Database migrations
+* Migrations run once per release in a dedicated Job, **before** the backend is updated: Helm
+  `pre-install,pre-upgrade`, and Argo CD `PreSync`. Never run them in an init container or in every replica.
+* **Old backend pods keep serving during and after the migration**, so every migration must stay compatible with
+  the previous backend version (expand/contract). When bumping the backend tag, check its new Alembic revisions. If a
+  migration is destructive, flag it as a breaking change (`feat!:`) and document the upgrade path.
+* `helm rollback` and Argo CD rollbacks do **not** downgrade the schema. Only the documented manual rollback
+  (`migrations.rollback.*`) does.
+* Details: `docs/applications.md#database-migrations`.
 
-The chart includes `NetworkPolicy` resources (`networking.k8s.io/v1`), **enabled by default**, that allow only the
-traffic the stack needs.
+### Argo CD compatibility
+* Rendering must be **deterministic**: no `lookup`, no `randAlphaNum`/`uuidv4`/`now`, no generated secrets or
+  certificates.
+* No `.Capabilities.APIVersions` checks for CRDs: they break `helm lint`/`helm template` without a cluster. Document
+  the CRDs as prerequisites instead.
+* Hooks carry both the Helm and the Argo CD annotations. Argo CD runs `PreSync` hooks on **every** sync.
+* Argo CD does not run Helm test hooks. Tests are for `helm test` in CI and manual installs.
+* The README contains an example Argo CD `Application` (OCI source `ghcr.io/max-pfeiffer/charts`, chart
+  `health-monitor`).
 
-* Default deny: select every pod of the chart and deny all ingress and egress traffic that is not explicitly allowed.
-* Allow **DNS egress** (UDP/TCP 53) to `kube-dns`/CoreDNS in `kube-system` for the pods that make outgoing connections
-  (backend, migrations, database). Make the selectors configurable.
-* **Frontend** (nginx serving static files only):
-  * Ingress: from the Gateway/ingress controller pods only, on port 8080. The namespace and pod selectors of the gateway
-    are configurable. Also allow the kubelet probes on `/healthz`; most CNIs allow these anyway.
-  * Egress: **none**. The frontend pods make no outgoing connections: not to the backend (the browser calls it through
-    the gateway), not to Keycloak (the browser talks to it directly), and they need no DNS. Do **not** add a
-    frontend → backend rule.
-* **Backend:**
-  * Ingress: only from the Gateway/ingress controller, on the backend container port. All API traffic comes from
-    browsers through the gateway. The frontend pods never call the backend.
-  * Egress: to the CNPG database pods on 5432, DNS, and Keycloak at `KEYCLOAK_URL` (server-side JWKS fetch for
-    token validation).
-* **Migrations `Job`:** no ingress. Egress only to the database on 5432 and DNS, not to Keycloak.
-* **Database (CNPG instance pods,** selected by `cnpg.io/cluster: <cluster-name>`):
-  * Ingress on 5432 from the backend pods and from the other instances of the same cluster (replication).
-  * Ingress on 8000 (instance manager status) and 5432 from the CNPG operator. The operator namespace and labels are
-    configurable and default to `cnpg-system` / `app.kubernetes.io/name: cloudnative-pg`.
-  * Ingress on 9187 (metrics) from the monitoring namespace, but only when monitoring is enabled.
-  * Egress to the Kubernetes API server (the instance manager needs it), to other instances of the cluster, and to the
-    object store when backups are enabled.
-* **Keycloak is external**, so the backend's egress target must be configurable: a namespace/pod selector (and port,
-  e.g. 8080) if `KEYCLOAK_URL` points at an in-cluster service, or `ipBlock` CIDRs on 443 if it runs outside the
-  cluster. If the backend reaches Keycloak through the cluster's own Gateway/load balancer, the egress rule must allow
-  that address instead.
-* Prometheus scraping of the applications: an optional ingress rule from the monitoring namespace.
-* Provide `extraIngress`/`extraEgress` per component for site-specific rules. Allow turning policies off globally
-  (`networkPolicy.enabled`).
-* Use the same pod selector labels as the Deployments. Never select pods outside this release.
-* Test the policies: render them with `helm template`, and if a cluster with a CNI that enforces policies is available
-  (for example kind with Calico or Cilium), verify that the allowed paths work and the others are blocked.
+### Security
+* Restricted Pod Security Standard: `runAsNonRoot`, an **explicit numeric `runAsUser`/`runAsGroup`**,
+  `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile.type: RuntimeDefault`.
+  * The frontend image declares `USER nginx` (a name, not a number), so the kubelet cannot verify that it is
+    non-root and refuses to start it. **Always set `runAsUser: 101`, `runAsGroup: 101`** for the frontend.
+  * Backend: `runAsUser: 1000`, `runAsGroup: 1000`.
+* `readOnlyRootFilesystem: true` for the backend (with an `emptyDir` at `/tmp`). `false` for the frontend: its
+  entrypoint writes `config.json`.
+* One ServiceAccount per component, with `automountServiceAccountToken: false`. Neither app uses the Kubernetes API.
+* Network policies are on by default. Default-deny is rendered **explicitly**; never rely on empty rules, whose
+  meaning differs between Cilium and Kubernetes (see `docs/networking.md`).
 
-## Configuration of the applications
+### Chart conventions
+* `Chart.yaml`: `apiVersion: v2`, `type: application`, name `health-monitor`, no dependencies. `kubeVersion`: at least
+  `>=1.30.0-0` (for `preStop.sleep`), raised if Gateway API v1.6.3 or the supported Cilium version needs more. Look
+  this up, do not guess.
+* **Do not bump the chart `version` by hand.** release-please does it from Conventional Commits.
+* **Image tags** are pinned per component (`backend.image.tag`, `frontend.image.tag`). Never `latest`, never derived
+  from `appVersion`. `appVersion` mirrors the backend tag, for display only. Renovate updates the tags.
+* Images: `image.registry` (default `docker.io`), `image.repository`, `image.tag`, `image.digest` (optional) and
+  `image.pullPolicy`, plus `global.imageRegistry` to override all registries (Docker Hub rate limits, mirrors).
+* Values groups: `global`, `backend`, `frontend`, `migrations`, `database`, `keycloak`, `networkPolicy`.
+* Each app component has: `replicaCount`, `image`, `imagePullSecrets`, `resources`, `podSecurityContext`,
+  `securityContext`, `serviceAccount`, `service`, `httpRoute`, `ingress`, `autoscaling`, `podDisruptionBudget`,
+  `networkPolicy` (extras only), `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`,
+  `priorityClassName`, `revisionHistoryLimit`, `extraEnv`, `podAnnotations`, `podLabels`, probes.
+* Required values (`database.existingSecret`, `keycloak.url`, `keycloak.backendUrl`, a hostname or `publicUrl` per
+  exposed component) are enforced with `required` in the templates **and** in `values.schema.json`.
+* `values.schema.json` uses `additionalProperties: false` for all chart-defined objects, so typos fail fast. It stays
+  open (`true`) only for Kubernetes pass-through fields: `resources`, `affinity`, `tolerations`, `nodeSelector`,
+  `topologySpreadConstraints`, `podAnnotations`, `podLabels`, `extraEnv`, `extraIngress`, `extraEgress`,
+  security contexts and route `filters`/`rules`.
+* Labels: the recommended `app.kubernetes.io/*` labels plus `app.kubernetes.io/component` (`backend`, `frontend`,
+  `migrations`, `test`), defined in `_helpers.tpl`.
+* Document values with helm-docs comments (`# --`), and regenerate the chart README.
+* `NOTES.txt`: the public URLs, the Keycloak client settings to configure, the Gateway `allowedRoutes` requirement, and
+  how to check the migrations Job (`kubectl logs job/...`, kept for `ttlSecondsAfterFinished`).
 
-* The environment variables of both applications are listed in the sections above. Take them from there, and check the
-  application repositories (linked above) when upgrading `appVersion`, because new releases may add settings. Do not
-  invent variables. If something is unclear, ask.
-* Derive the cross-application defaults from one place in `_helpers.tpl`, so they cannot drift apart: the backend
-  origin for `VITE_API_BASE_URL`, the frontend origin for `CORS_ALLOWED_ORIGINS`, and the Keycloak URL/realm.
-* Keep image repository, tag and pull policy separate for the backend and the frontend. The tag defaults to the chart's
-  `appVersion` where that makes sense.
-
-## Chart conventions
-
-* Standard layout: `Chart.yaml`, `values.yaml`, `values.schema.json`, `templates/`, `templates/_helpers.tpl`,
-  `templates/NOTES.txt`, `templates/tests/`.
-* Group values by component: `backend`, `frontend`, `postgresql` (CNPG), `keycloak`, plus global settings such as
-  `imagePullSecrets` and `nameOverride`.
-* Each component has: `enabled`, `replicaCount`, `image`, `resources`, `podSecurityContext`/`securityContext`,
-  `service`, `httpRoute`, `ingress`, `autoscaling`, `podDisruptionBudget`, `networkPolicy`, `nodeSelector`,
-  `tolerations`, `affinity`, `topologySpreadConstraints`, `env`/`extraEnv`, liveness/readiness probes.
-* Use the recommended `app.kubernetes.io/*` labels, plus an `app.kubernetes.io/component` label (`backend`,
-  `frontend`, `database`). Define names and labels in `_helpers.tpl`.
-* Secure defaults: non-root, `readOnlyRootFilesystem` where possible, dropped capabilities, no privilege escalation.
-* Document every value in `values.yaml` with comments, and keep `values.schema.json` and the README in sync with
-  `values.yaml`.
-* Bump the chart `version` in `Chart.yaml` for every change to the chart (SemVer).
-
-## Validation
-
-Run these before you consider a change done:
+## Validation (quick)
 
 ```shell
-helm lint .
-helm template test . > /dev/null
-helm template test . --set postgresql.cnpg.enabled=false   # and other relevant value combinations
-helm template test . --api-versions gateway.networking.k8s.io/v1   # HTTPRoutes render
-helm template test . --set backend.autoscaling.enabled=true --set frontend.autoscaling.enabled=true
-helm template test . --set networkPolicy.enabled=false
+CHART=charts/health-monitor
+helm lint $CHART -f $CHART/ci/default-values.yaml
+helm template test $CHART -f $CHART/ci/default-values.yaml > /dev/null
+helm unittest $CHART
 ```
 
-If they are available, also run `kubeconform` (with the CNPG and Gateway API CRD schemas) and `helm unittest`.
+Run the full matrix, kubeconform and the e2e tests as described in `docs/release.md#validation` before considering a
+change done.
 
 ## Git
 
-* Commit or push only when asked.
+* Commit or push only when asked. Commits follow [Conventional Commits](https://www.conventionalcommits.org/) because
+  release-please derives versions from them. Changing or removing a value is breaking (`feat!:`).
 * Never commit secrets, real credentials or Keycloak client secrets.
